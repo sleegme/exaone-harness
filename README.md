@@ -4,6 +4,15 @@ Python 3.10 이상과 Linux의 `bubblewrap`(`bwrap`)이 필요하다. Python 패
 이미 격리된 컨테이너 안에서는 `--no-bwrap`로 bwrap 셸 격리를 건너뛰고 작업 폴더 안에서 직접 실행한다.
 기존 벤치 하네스에서 독립된 실행기이며, `guide.txt`는 `guide-weak-v3.txt`의 복사본이다.
 
+## 벤치마크 비교
+
+![벤치마크별 통과 과제 수: A EXAONE 기본 3개, B EXAONE 하네스 15개, D gpt-6.2-sol 32개, E GLM-5.3 11개, F GLM-5.4 23개](docs/benchmark.png)
+
+이 저장소의 `agent.py`, `guide.txt`, `harbor_agent.py`가 B열 점수를 낸 코드다. [Harbor](https://github.com/harbor-framework/harbor)로 80개 과제를 돌렸고,
+속도 과제(algotune)와 gaia2는 2026-12-23에 다시 채점했다. F만 원래 채점 그대로다.
+추론 강도가 서로 다르고(A·E max, B low, D xhigh, F high) 시작하지 못한 시도도 있어 같은 조건의 실력 비교는 아니다.
+자세한 주의 사항은 그림 아래에 있다.
+
 ## 실행
 
 작업 지시를 텍스트 파일에 쓰고 별도의 작업 폴더를 준비한다.
@@ -36,19 +45,20 @@ python3 agent.py --task task.txt --workdir ./my-task \
 ## 실행기가 강제하는 여섯 장치
 
 1. 요청별 종료 이유·usage·역할·도구 유무를 보존한다. `length`, 빈 답, 잘못된 역할,
-   턴 제한은 실패이며 `final`은 null이다. 잘린 도구 호출은 실행하지 않는다.
+   턴 제한은 실패이며 `final`은 null이다. 단, 빈 답과 형식이 깨진 도구 호출(호출 id가 있는 것)은 연속 3번까지
+   모델에게 알리고 이어서 진행한다. 잘린 도구 호출은 실행하지 않는다.
    최종 답은 도구 없는 정상 assistant `stop` 응답에서만 나온다.
    `<think>` 또는 `</think>`가 최종 본문에 섞여도 실패 처리한다.
 2. EXAONE 응답은 SSE 스트림으로 받으며 실행기가 두 예산을 독립적으로 검사한다.
-   `reasoning_content`가 실행 전체의 `--reasoning-budget`을 초과하면 즉시 HTTP를 닫고
+   `reasoning_content`가 한 턴의 `--reasoning-budget`을 초과하면 즉시 HTTP를 닫고
    `reasoning_budget_exceeded` 실패를 기록한다. `content`가 요청별 `--final-budget`을
    초과하면 `final_budget_exceeded` 실패다. 두 경우 모두 final은 null이고 도구도 실행하지 않는다.
    provider tokenizer가 없어 UTF-8 바이트 하나를 예산 단위 하나로 보수적으로 센다.
    따라서 한글·다중 바이트 문자 등은 실제 tokenizer보다 일찍 중단될 수 있다.
    보고서의 `counting=utf8_byte_upper_bound`와 `budget_usage`가 실제 과금 usage와 이를 구분한다.
    스트림 델타 단위로 검사하므로 초과를 드러낸 델타는 수신되지만 답이나 도구에 반영하지 않는다.
-   추론 소비는 턴 및 부분 스트림 전송 재시도 전체에 누적되며 환급되지 않는다.
-   예산을 정확히 소진한 뒤 다음 요청은 `enable_thinking=false`, `max_tokens=final_tokens`다.
+   추론 소비는 같은 턴의 전송 재시도에 누적되며 환급되지 않고, 다음 턴은 예산을 새로 받는다.
+   예산을 정확히 소진한 뒤 같은 턴의 재시도는 `enable_thinking=false`, `max_tokens=final_tokens`다.
    제공자가 thinking을 무시해 다시 추론을 보내면 즉시 같은 실패로 중단한다.
    아직 추론 여유가 있으면 서버 max_tokens는 잔여 추론과 답변 예산의 합이지만,
    로컬 스트림 검사가 각각의 상한을 강제한다. 도구 호출 델타는 조립 후 정상 완료일 때만 실행한다.
@@ -69,19 +79,21 @@ python3 agent.py --task task.txt --workdir ./my-task \
    실제 연결은 프록시 환경변수를 사용하지 않는 전용 HTTPS opener로 수행한다.
    무응답·마감 초과는 전송 기록의 `error=transport_timeout`으로 남기고
    사용한 시간과 재시도 대기를 동일한 전체 예산에서 차감한다.
-   `--retry-budget`(기본 300초), `--request-timeout`(60초), 최대 10회,
+   `--retry-budget`(기본 300초), `--request-timeout`(900초), 최대 100회,
    `--concurrency`(1)의 공유 semaphore를 적용한다. 한 CLI의 모델 호출과 도구는 순차다.
    동시성 제한은 같은 executor를 공유하는 호출에 적용되며 여러 CLI 프로세스 사이 전역 제한은 아니다.
 4. 실제 전송 시도 합계 `model_seconds`, 도구 합계 `tool_seconds`,
    재시도 대기 `retry_wait_seconds`, 전체 `wall_seconds`를 분리한다.
    모델 시간은 서버 내부 순수 추론 시간이 아니라 HTTP 왕복 시간이다.
 5. 읽기·검색·쓰기의 경로를 resolve한 뒤 작업 폴더 경계를 검사한다.
-   shell은 host `/`를 마운트하지 않는 bubblewrap에서 실행한다.
+   shell은 bubblewrap에서 실행한다.
    `/usr`의 실행기·라이브러리만 읽기 전용으로 제공하고 작업 폴더만 `/work`로 연결한다.
-   홈·부모 벤치·호스트 `/tmp`·환경변수 키와 네트워크는 보이지 않는다.
+   작업 폴더 밖의 파일·환경변수 키와 네트워크는 보이지 않는다.
    `/proc`과 `/dev`는 격리된 실행 환경용이다. 도구의 경로는 상대 경로나 `/work/...`다.
    sandbox가 없거나 동작하지 않아도 host shell로 우회하지 않는다.
-   벤치 보호 경로와 겹치는 workdir 및 보고서 출력 경로도 거부한다.
+   작업 폴더는 통째로 `/work`에 연결되므로 `/`, 홈, `/tmp`를 작업 폴더로 주면 그 안의 파일이 그대로 보인다.
+   별도의 폴더를 써야 한다. `/tmp/exa-harness`나 `/tmp/exa-bench`가 있으면 그와 겹치는 작업 폴더를 거부한다.
+   보고서 출력 경로로는 두 폴더를 항상 거부한다.
 6. 모든 shell 명령에 명령 문자열과 작업 파일 상태 해시를 적용한다.
    내용·경로·권한·symlink 대상이 같으면 재실행 대신 `UNCHANGED`와 이전 결과 요약을 준다.
    실패한 검사도 중복 실행하지 않는다. 파일 변경 후에는 재검사가 가능하다.
@@ -89,14 +101,19 @@ python3 agent.py --task task.txt --workdir ./my-task \
    나머지 작업 파일 전체를 관련 상태로 취급하므로 출력 파일도 변경이면 재실행을 허용한다.
    상태는 실행 전 해시이며 검사가 직접 파일을 바꾸면 새 상태의 검사로 간주하지 않는다.
 
-## 현재 검증 범위
+## MCP 도구
 
-실제 EXAONE API는 호출하지 않았다. 실제 ExaClient의 HTTP를 SSE 재생으로 대체해
-초과 시 조기 연결 종료를 검증한다. 스트리밍 추론/답변 초과, 턴 간 누적 및 thinking 해제,
+`--mcp-file servers.json`에 `[{"name": "이름", "url": "http://..."}]`를 주면 각 서버의 도구를
+`mcp_<이름>_<도구>`로 모델에 제공한다. streamable HTTP 서버만 지원한다.
+
+## 테스트 범위
+
+`tests.py`는 실제 EXAONE API를 호출하지 않는다. 실제 ExaClient의 HTTP를 SSE 재생으로 대체해
+초과 시 조기 연결 종료를 검증한다. 스트리밍 추론/답변 초과, 턴별 예산과 thinking 해제,
 부분 스트림 재시도 후 소비 보존, 종료 판정, 429/503 재시도와 시간 예산,
-동시 호출 제한, 시간 분리, 실제 sandbox 탈출 거부, 중복 차단을 스텁으로 검사한다.
+동시 호출 제한, 시간 분리, 실제 sandbox 탈출 거부, 중복 차단, 깨진 도구 호출 복구를 스텁으로 검사한다.
+MCP 도구 호출은 localhost 서버로 검사한다.
 느린 헤더·무응답·부분 본문·heartbeat는 localhost 서버와 실제 urllib/socket으로도 검사한다.
 이 로컬 검사는 TLS만 우회하며 외부 DNS나 EXAONE에 접속하지 않는다.
 별도 주입형 검사는 DNS가 계속 막힌 상태에서도 deadline에 반환하는 것과
 늦은 해석 결과의 연결 차단, DNS 오류의 전송 오류 분류를 확인한다.
-실행 중인 벤치가 끝난 뒤 실제 제공자 호환성과 품질을 확인해야 한다.

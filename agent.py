@@ -110,15 +110,27 @@ class Budgets:
 
 @dataclass(slots=True)
 class RunBudget:
-    """Reasoning is cumulative across turns and transport attempts in one run."""
+    """Reasoning limit applies per turn; transport retries within a turn share it.
+
+    reasoning_used stays the run total for reporting; turn_start marks where the
+    current turn began so long multi-turn tasks are not starved by earlier turns.
+    """
 
     limits: Budgets
     reasoning_used: int = 0
+    turn_start: int = 0
+
+    def start_turn(self) -> None:
+        self.turn_start = self.reasoning_used
+
+    @property
+    def turn_used(self) -> int:
+        return self.reasoning_used - self.turn_start
 
     @property
     def remaining(self) -> Budgets:
         return Budgets(
-            max(0, self.limits.reasoning_tokens - self.reasoning_used),
+            max(0, self.limits.reasoning_tokens - self.turn_used),
             self.limits.final_tokens,
         )
 
@@ -406,7 +418,7 @@ class ReplayClient:
 class RetryPolicy:
     budget_seconds: float = 300
     timeout_seconds: float = 60
-    max_attempts: int = 10
+    max_attempts: int = 100
     concurrency: int = 1
 
     def __post_init__(self) -> None:
@@ -461,7 +473,7 @@ class Executor:
                 content = text(delta.get("content") or "")
                 budget.reasoning_used += token_upper_bound(reasoning)
                 answer_used += token_upper_bound(content)
-                if budget.reasoning_used > budget.limits.reasoning_tokens:
+                if budget.turn_used > budget.limits.reasoning_tokens:
                     finish = "reasoning_budget_exceeded"
                     break
                 if answer_used > budget.limits.final_tokens:
@@ -609,11 +621,121 @@ TOOLS = [
     tool_spec("write_file", "Write task file", {
         "path": {"type": "string"}, "content": {"type": "string"},
     }, ["path", "content"]),
-    tool_spec("run", "Run shell in /work, sequentially, no network, 60s timeout. "
+    tool_spec("run", "Run shell in /work, sequentially, 60s timeout. "
               "An identical command with unchanged task files returns its previous summary.", {
                   "cmd": {"type": "string"},
               }, ["cmd"]),
 ]
+
+
+class McpRegistry:
+    """Streamable-http MCP client: each server's tools become model tools."""
+
+    def __init__(self, path: Path, timeout: float = 240.0):
+        entries = json.loads(path.read_text())
+        if not isinstance(entries, list):
+            raise ProtocolError("mcp file must contain a JSON array")
+        self.servers: list[Document] = []
+        for entry in entries:
+            server = mapping(entry)
+            self.servers.append({
+                "name": text(server["name"]), "url": text(server["url"]),
+                "session": None, "tools": None,
+            })
+        self.timeout = timeout
+        self.specs: list[Document] = []
+
+    def _rpc(self, server: Document, method: str, params: Document) -> Document:
+        request = {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": method,
+                   "params": params}
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if server["session"]:
+            headers["Mcp-Session-Id"] = server["session"]
+        body = json.dumps(request).encode()
+        req = urllib.request.Request(server["url"], data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                server["session"] = response.headers.get("Mcp-Session-Id") or server["session"]
+                raw = response.read()
+                content_type = response.headers.get("Content-Type", "")
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise TransportError(f"mcp {server['name']}: {error}") from error
+        document: JSON
+        if "text/event-stream" in content_type:
+            for event in sse_events(raw.splitlines()):
+                if "result" in event or "error" in event:
+                    document = event
+                    break
+            else:
+                raise TransportError(f"mcp {server['name']}: no result event in stream")
+        else:
+            document = json.loads(raw)
+        answer = mapping(document)
+        if "error" in answer:
+            raise TransportError(f"mcp {server['name']}: {answer['error']}")
+        return mapping(answer["result"])
+
+    def _notify(self, server: Document, method: str) -> None:
+        body = json.dumps({"jsonrpc": "2.0", "method": method}).encode()
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if server["session"]:
+            headers["Mcp-Session-Id"] = server["session"]
+        req = urllib.request.Request(server["url"], data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                response.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise TransportError(f"mcp {server['name']}: {error}") from error
+
+    def tools(self) -> list[Document]:
+        if self.specs:
+            return self.specs
+        for server in self.servers:
+            self._rpc(server, "initialize", {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "exa-harness", "version": "1"},
+            })
+            self._notify(server, "notifications/initialized")
+            listing = self._rpc(server, "tools/list", {})
+            tools = listing.get("tools") or []
+            if not isinstance(tools, list):
+                raise ProtocolError("mcp tools/list must return an array")
+            server["tools"] = {}
+            for tool in tools:
+                tool = mapping(tool)
+                name = f"mcp_{text(server['name'])}_{text(tool['name'])}"
+                server["tools"][name] = text(tool["name"])
+                self.specs.append({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": text(tool.get("description") or name),
+                        "parameters": mapping(tool.get("inputSchema") or {
+                            "type": "object", "properties": {}, "required": []}),
+                    },
+                })
+        return self.specs
+
+    def execute(self, name: str, arguments: Document) -> str:
+        try:
+            for server in self.servers:
+                target = (server["tools"] or {}).get(name)
+                if target is None:
+                    continue
+                result = self._rpc(server, "tools/call", {
+                    "name": target, "arguments": arguments})
+                content = result.get("content") or []
+                parts = [text(item.get("text")) for item in content
+                         if isinstance(item, dict) and item.get("type") == "text"]
+                summary = "\n".join(p for p in parts if p)
+                if result.get("isError"):
+                    return f"ERROR: {summary or 'mcp tool error'}"
+                return summary[:20000] or json.dumps(result, ensure_ascii=False)[:20000]
+            raise ProtocolError(f"unknown tool: {name}")
+        except (TransportError, ProtocolError) as error:
+            return f"ERROR: {error}"
 
 
 class Sandbox:
@@ -624,6 +746,8 @@ class Sandbox:
         if not self.root.is_dir():
             raise ProtocolError("workdir must be a directory")
         for protected in PROTECTED:
+            if not protected.exists():
+                continue
             if self.root.is_relative_to(protected) or protected.is_relative_to(self.root):
                 raise PermissionError("workdir overlaps a protected benchmark directory")
         self.isolate = isolate
@@ -761,16 +885,28 @@ class Reply:
         )
 
 
+MAX_RECOVERIES = 3  # consecutive empty replies / malformed tool calls tolerated
+EMPTY_REPLY_NUDGE = (
+    "Your last reply was empty. Continue the task: call a tool, "
+    "or give the final answer if you have it."
+)
+
+
 def run_agent(
     task: str, sandbox: Sandbox, executor: Executor, guide: str,
     *, max_turns: int = 25, budgets: Budgets = Budgets(),
+    mcp: McpRegistry | None = None,
 ) -> Document:
     """Only a complete assistant stop with nonempty final content can succeed."""
     if max_turns < 1:
         raise ProtocolError("max_turns must be positive")
+    tools = list(TOOLS) + (mcp.tools() if mcp else [])
+    network = "no network" if sandbox.isolate else "full network access"
     messages: list[JSON] = [
         {"role": "system", "content": guide + "\nTools use paths relative to /work. "
-         "Shell calls run sequentially. Read/write access is limited to the task folder."},
+         "Shell calls run sequentially; the shell has " + network + ". "
+         "Read/write access is limited to the task folder. "
+         "Tools named mcp_<server>_<tool> call external MCP services."},
         {"role": "user", "content": task},
     ]
     records: list[JSON] = []
@@ -789,7 +925,9 @@ def run_agent(
             "stream_caps_enforced": streaming,
         },
     }
+    recoveries = 0
     for turn in range(1, max_turns + 1):
+        run_budget.start_turn()
         request_id = uuid.uuid4().hex
         record: Document = {
             "request_id": request_id, "turn": turn, "started_at": utc(),
@@ -799,7 +937,7 @@ def run_agent(
         records.append(record)
         try:
             payload: Document = {
-                "model": "k-exaone_v2.5", "messages": list(messages), "tools": list(TOOLS),
+                "model": "k-exaone_v2.5", "messages": list(messages), "tools": tools,
                 **run_budget.remaining.parameters(executor.client.separate_budgets),
             }
             response = executor.request(payload, request_id, budget=run_budget)
@@ -839,6 +977,11 @@ def run_agent(
             break
         if not reply.calls:
             content = (reply.message.get("content") or "").strip()
+            if reply.finish_reason == "stop" and not content and recoveries < MAX_RECOVERIES:
+                recoveries += 1
+                record["recovered"] = "empty_reply"
+                messages.append({"role": "user", "content": EMPTY_REPLY_NUDGE})
+                continue
             if reply.finish_reason != "stop" or not content:
                 record["failure"] = outcome["failure"] = "empty_reply"
                 break
@@ -850,17 +993,28 @@ def run_agent(
             messages.append(reply.message)
             break
         messages.append(reply.message)
+        protocol_error = False
         for call in reply.calls:
             before, start_wall = executor.clock(), utc()
+            raw_id = call.get("id") if isinstance(call, dict) else None
+            name = None
             try:
                 function = mapping(call.get("function"))
                 name = text(function.get("name"))
                 arguments = mapping(json.loads(text(function.get("arguments"))))
-                result = sandbox.execute(name, arguments)
+                if mcp and name.startswith("mcp_"):
+                    result = mcp.execute(name, arguments)
+                else:
+                    result = sandbox.execute(name, arguments)
                 call_id = text(call.get("id"))
             except (ProtocolError, json.JSONDecodeError) as error:
-                record["failure"] = outcome["failure"] = f"tool_protocol: {error}"
-                break
+                # Without a call id the reply cannot be answered; past the cap, stop.
+                if not isinstance(raw_id, str) or not raw_id or recoveries >= MAX_RECOVERIES:
+                    record["failure"] = outcome["failure"] = f"tool_protocol: {error}"
+                    break
+                call_id, protocol_error = raw_id, True
+                result = (f"error: invalid tool call ({error}). "
+                          "Fix the tool name or JSON arguments and call again.")
             tool_records.append({
                 "request_id": request_id, "tool_call_id": call_id, "name": name,
                 "started_at": start_wall, "ended_at": utc(),
@@ -869,6 +1023,11 @@ def run_agent(
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
         if record["failure"] is not None:
             break
+        if protocol_error:
+            recoveries += 1
+            record["recovered"] = "tool_protocol"
+        else:
+            recoveries = 0
     if outcome["failure"] == "turn_limit":
         mapping(records[-1])["failure"] = "turn_limit"
     request_ids = {mapping(record)["request_id"] for record in records}
@@ -896,8 +1055,9 @@ def main() -> int:
     parser.add_argument("--reasoning-budget", type=int, default=4096)
     parser.add_argument("--final-budget", type=int, default=4096)
     parser.add_argument("--retry-budget", type=float, default=300)
-    parser.add_argument("--request-timeout", type=float, default=60)
+    parser.add_argument("--request-timeout", type=float, default=900)
     parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--mcp-file", type=Path, help="JSON array of MCP servers")
     parser.add_argument("--output", type=Path, help="JSON report outside the task folder")
     parser.add_argument("--no-bwrap", action="store_true",
                         help="run shell tools without bubblewrap (already-isolated containers only)")
@@ -921,7 +1081,7 @@ def main() -> int:
     sandbox = Sandbox(args.workdir, isolate=not args.no_bwrap)
     output = args.output or Path(__file__).parent / "logs" / f"{uuid.uuid4().hex}.json"
     output = output.resolve()
-    if output.is_relative_to(sandbox.root):
+    if sandbox.root != Path("/") and output.is_relative_to(sandbox.root):
         parser.error("--output must be outside the task folder")
     for protected in PROTECTED:
         if output.is_relative_to(protected):
@@ -931,6 +1091,7 @@ def main() -> int:
         Executor(client, RetryPolicy(args.retry_budget, args.request_timeout, concurrency=args.concurrency)),
         Path(__file__).with_name("guide.txt").read_text(),
         max_turns=args.max_turns, budgets=Budgets(args.reasoning_budget, args.final_budget),
+        mcp=McpRegistry(args.mcp_file) if args.mcp_file else None,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

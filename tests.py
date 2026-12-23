@@ -15,13 +15,14 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Iterator
 from unittest.mock import patch
 
 from agent import (
-    Budgets, Document, ExaClient, Executor, JSON, ReplayClient, RequestFailed, RetryPolicy,
+    Budgets, Document, ExaClient, Executor, JSON, McpRegistry, ReplayClient, RequestFailed, RetryPolicy,
     Sandbox, TransportError, mapping, run_agent,
 )
 
@@ -76,14 +77,17 @@ def termination() -> None:
     ]
     with tempfile.TemporaryDirectory() as directory:
         for response, failure in cases:
+            # Three consecutive empty replies are nudged; the fourth ends the run.
+            turns = 4 if failure == "empty_reply" else 1
             result = run_agent(
-                "task", Sandbox(Path(directory)), Executor(ReplayClient([response])),
-                GUIDE, max_turns=1,
+                "task", Sandbox(Path(directory)), Executor(ReplayClient([response] * turns)),
+                GUIDE, max_turns=turns,
             )
             assert result["status"] == "failed", failure
             assert result["failure"] == failure
             assert result["final"] is None
-            record = mapping(result["requests"][0])
+            assert len(result["requests"]) == turns
+            record = mapping(result["requests"][-1])
             assert record["failure"] == failure
             assert record["usage"] == response["usage"]
             assert record["role"] == mapping(mapping(response["choices"][0])["message"])["role"]
@@ -257,8 +261,8 @@ def streaming_answer_budget() -> None:
     assert client.closed == 1
 
 
-def streaming_cumulative_budget() -> None:
-    """Exact exhaustion across tool turns disables thinking on the next request."""
+def streaming_budget_resets_each_turn() -> None:
+    """Each turn gets the full reasoning budget; the report keeps the run total."""
     first = call("write_file", {"path": "x", "content": "first"})
     client = StreamingReplayClient([
         [
@@ -266,7 +270,7 @@ def streaming_cumulative_budget() -> None:
             delta({"tool_calls": [{**first, "index": 0}]}, "tool_calls"),
         ],
         [
-            delta({"reasoning_content": "bc"}),
+            delta({"reasoning_content": "bcd"}),
             delta({"tool_calls": [{
                 "index": 0, "id": "c2", "type": "function",
                 "function": {"name": "write_file", "arguments": '{"path":'},
@@ -284,22 +288,19 @@ def streaming_cumulative_budget() -> None:
     assert result["status"] == "succeeded"
     assert result["final"] == "done"
     assert result["budget"]["mode"] == "stream_enforced"
-    assert result["budget"]["reasoning_used"] == 3
-    assert [p["chat_template_kwargs"]["enable_thinking"] for p in client.payloads] == [True, True, False]
-    assert [p["max_tokens"] for p in client.payloads] == [131, 130, 128]
-    assert [r["budget_usage"]["reasoning_total"] for r in result["requests"]] == [1, 3, 3]
+    assert result["budget"]["reasoning_used"] == 4
+    assert [p["chat_template_kwargs"]["enable_thinking"] for p in client.payloads] == [True, True, True]
+    assert [p["max_tokens"] for p in client.payloads] == [131, 131, 131]
+    assert [r["budget_usage"]["reasoning_total"] for r in result["requests"]] == [1, 4, 4]
     assert client.closed == 3
 
 
 def streaming_retry_keeps_reasoning_charge() -> None:
-    """Partial streams cannot replenish the run's reasoning budget on retry."""
+    """A retry inside a turn cannot replenish that turn's reasoning budget."""
     first = call("list_dir", {"path": "."})
     client = StreamingReplayClient([
-        [delta({"reasoning_content": "ab"}), {"error": {"status": 429, "retry_after": "0"}}],
-        [
-            delta({"reasoning_content": "c"}),
-            delta({"tool_calls": [{**first, "index": 0}]}, "tool_calls"),
-        ],
+        [delta({"reasoning_content": "abc"}), {"error": {"status": 429, "retry_after": "0"}}],
+        [delta({"tool_calls": [{**first, "index": 0}]}, "tool_calls")],
         [delta({"content": "done"}, "stop")],
     ])
     clock = Clock()
@@ -310,9 +311,9 @@ def streaming_retry_keeps_reasoning_charge() -> None:
     assert result["status"] == "succeeded"
     assert result["budget"]["reasoning_used"] == 3
     assert [a["status"] for a in result["transport_attempts"]] == [429, 200, 200]
-    assert [a["reasoning_budget_used"] for a in result["transport_attempts"]] == [2, 1, 0]
-    assert [p["max_tokens"] for p in client.payloads] == [131, 129, 128]
-    assert client.payloads[-1]["chat_template_kwargs"]["enable_thinking"] is False
+    assert [a["reasoning_budget_used"] for a in result["transport_attempts"]] == [3, 0, 0]
+    assert [p["max_tokens"] for p in client.payloads] == [131, 128, 131]
+    assert [p["chat_template_kwargs"]["enable_thinking"] for p in client.payloads] == [True, False, True]
     assert len(result["requests"]) == 2
     assert client.closed == 3
 
@@ -735,15 +736,15 @@ def retry_budget_and_status() -> None:
 def retry_storm_recovers() -> None:
     """A 429 storm inside the default five-minute retry budget recovers."""
     assert RetryPolicy().budget_seconds == 300
-    assert RetryPolicy().max_attempts == 10
+    assert RetryPolicy().max_attempts == 100
     clock = Clock()
-    client = ReplayClient([{"error": {"status": 429, "retry_after": "1"}}] * 9 + [reply()])
+    client = ReplayClient([{"error": {"status": 429, "retry_after": "1"}}] * 29 + [reply()])
     executor = Executor(client, RetryPolicy(), clock=clock.read, sleep=clock.advance)
     with tempfile.TemporaryDirectory() as directory:
         result = run_agent("task", Sandbox(Path(directory)), executor, GUIDE)
     assert result["status"] == "succeeded"
-    assert [a["status"] for a in result["transport_attempts"]] == [429] * 9 + [200]
-    assert result["retry_wait_seconds"] == 9
+    assert [a["status"] for a in result["transport_attempts"]] == [429] * 29 + [200]
+    assert result["retry_wait_seconds"] == 29
 
 
 def concurrency_limit() -> None:
@@ -943,10 +944,85 @@ def cli_end_to_end() -> None:
         assert json.loads(report.read_text())["final"] is None
 
 
+def malformed_tool_calls_recover() -> None:
+    """A broken call is answered with an error up to three times in a row, then ends the run."""
+    broken = call("write_file", {})
+    broken["function"]["arguments"] = '{"path":'
+    bad = reply(None, "tool_calls", [broken])
+    with tempfile.TemporaryDirectory() as directory:
+        def run(responses: list[JSON]) -> Document:
+            return run_agent("task", Sandbox(Path(directory)), Executor(ReplayClient(responses)), GUIDE)
+
+        recovered = run([bad, reply()])
+        assert recovered["status"] == "succeeded"
+        assert recovered["requests"][0]["recovered"] == "tool_protocol"
+        assert recovered["tools"][0]["result"].startswith("error: invalid tool call")
+        capped = run([bad] * 4)
+        assert capped["failure"].startswith("tool_protocol: ")
+        assert len(capped["requests"]) == 4
+        # Without a call id there is nothing to answer.
+        unanswerable = run([reply(None, "tool_calls", [{**broken, "id": None}])])
+        assert unanswerable["failure"].startswith("tool_protocol: ")
+
+
+def mcp_tools_over_http() -> None:
+    """Server tools are offered to the model and called with the server's session id."""
+    seen: list[tuple[str, str | None]] = []
+    offered: list[list[str]] = []
+
+    class RecordingClient(ReplayClient):
+        def complete(self, payload: Document, timeout: float) -> Document:
+            offered.append([tool["function"]["name"] for tool in payload["tools"]])
+            return super().complete(payload, timeout)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request["method"]
+            seen.append((method, self.headers.get("Mcp-Session-Id")))
+            result = {
+                "tools/list": {"tools": [{"name": "add", "inputSchema": {"type": "object"}}]},
+                "tools/call": {"content": [{"type": "text", "text": json.dumps(request.get("params"))}]},
+            }.get(method, {})
+            body = json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": result})
+            # tools/call answers as an event stream, the rest as plain JSON.
+            stream = method == "tools/call"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            self.send_header("Mcp-Session-Id", "s1")
+            self.end_headers()
+            self.wfile.write((f"data: {body}\n\n" if stream else body).encode())
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory, "mcp.json")
+            config.write_text(json.dumps([{"name": "calc", "url": f"http://127.0.0.1:{server.server_port}"}]))
+            client = RecordingClient([
+                reply(None, "tool_calls", [call("mcp_calc_add", {"a": 1})]), reply(),
+            ])
+            result = run_agent("task", Sandbox(Path(directory)), Executor(client), GUIDE,
+                               mcp=McpRegistry(config))
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert result["status"] == "succeeded"
+    assert json.loads(result["tools"][0]["result"]) == {"name": "add", "arguments": {"a": 1}}
+    assert [names[-1] for names in offered] == ["mcp_calc_add", "mcp_calc_add"]
+    assert seen == [("initialize", None), ("notifications/initialized", "s1"),
+                    ("tools/list", "s1"), ("tools/call", "s1")]
+
+
 def main() -> None:
     tests: list[Callable[[], None]] = [
         termination, independent_budgets, streaming_reasoning_budget, streaming_answer_budget,
-        streaming_cumulative_budget, streaming_retry_keeps_reasoning_charge,
+        streaming_budget_resets_each_turn, streaming_retry_keeps_reasoning_charge,
         exa_streaming_wire_budget, exa_streaming_wire_completion,
         raw_stream_deadline, silent_stream_remaining_timeout, stream_timeouts_share_retry_budget,
         watchdog_interrupts_partial_line,
@@ -954,6 +1030,7 @@ def main() -> None:
         slow_resolver_deadline, resolver_error_remains_transport_error,
         transport_retries, retry_budget_and_status, retry_storm_recovers,
         concurrency_limit, separate_times, sandbox_boundary, duplicate_guard,
+        malformed_tool_calls_recover, mcp_tools_over_http,
         no_bwrap_shell, cli_end_to_end,
     ]
     for test in tests:
