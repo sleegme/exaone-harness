@@ -24,16 +24,24 @@ const DEPENDENCY_DIRS = new Set(["node_modules", ".venv", "venv"]);
 const CACHE_DIRS = new Set(["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"]);
 /** Staging, commits, checkouts and fetches each touch one of these. */
 const GIT_STATE = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"];
+const TIMEOUT_GUIDELINE = `Commands are stopped after ${SHELL_TIMEOUT_SECONDS} seconds unless you set a longer timeout.`;
 const EMPTY_REPLY_NUDGE =
 	"Your last reply was empty. Continue the task: call a tool, or give the final answer if you have it.";
 
 /** Names, modes, sizes and modification times under `root`, or undefined when it is too large to walk. */
-export function workspaceState(root: string): string | undefined {
+function workspaceState(root: string): string | undefined {
 	const digest = createHash("sha256");
 	let entries = 0;
+	const addError = (path: string, error: unknown) => {
+		digest.update(`${path}\0${(error as NodeJS.ErrnoException).code}\0`);
+	};
 	const add = (path: string) => {
-		const stat = lstatSync(path, { throwIfNoEntry: false });
-		if (stat) digest.update(`${path}\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}\0`);
+		try {
+			const stat = lstatSync(path, { throwIfNoEntry: false });
+			if (stat) digest.update(`${path}\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}\0`);
+		} catch (error) {
+			addError(path, error);
+		}
 	};
 	const pending = [root];
 	for (let directory = pending.pop(); directory !== undefined; directory = pending.pop()) {
@@ -41,7 +49,7 @@ export function workspaceState(root: string): string | undefined {
 		try {
 			children = readdirSync(directory, { withFileTypes: true });
 		} catch (error) {
-			digest.update(`${directory}\0${(error as NodeJS.ErrnoException).code}\0`);
+			addError(directory, error);
 			continue;
 		}
 		entries += children.length;
@@ -98,15 +106,14 @@ export default function exaoneHarness(pi: ExtensionAPI) {
 		],
 	});
 
-	// The user may be asking for a rerun, and time has passed: nothing from before this message counts as known.
-	pi.on("input", () => {
-		results.clear();
-		nudges = 0;
-	});
-
 	pi.on("before_agent_start", (event, ctx) => {
 		if (!isExaone(ctx)) return;
-		event.systemPromptOptions.sections = { ...event.systemPromptOptions.sections, stop_rules: guide };
+		const options = event.systemPromptOptions;
+		options.sections = { ...options.sections, stop_rules: guide };
+		options.toolGuidelines = {
+			...options.toolGuidelines,
+			bash: [...(options.toolGuidelines?.bash ?? []), TIMEOUT_GUIDELINE],
+		};
 	});
 
 	pi.on("tool_call", (event, ctx) => {
@@ -115,7 +122,7 @@ export default function exaoneHarness(pi: ExtensionAPI) {
 		input.timeout ??= SHELL_TIMEOUT_SECONDS;
 		const state = workspaceState(ctx.cwd);
 		if (state === undefined) return;
-		const check = `${state}\0${input.command}`;
+		const check = `${state}\0${input.timeout}\0${input.command}`;
 		const previous = results.get(check);
 		if (previous === undefined) {
 			running.set(event.toolCallId, check);
@@ -139,6 +146,12 @@ export default function exaoneHarness(pi: ExtensionAPI) {
 
 	pi.on("message_end", (event) => {
 		const message = event.message;
+		if (message.role === "user") {
+			// The user may be asking for a rerun, and time has passed: nothing from before this message counts as known.
+			// Messages sent during a command arrive here after its result.
+			results.clear();
+			nudges = 0;
+		}
 		if (message.role !== "assistant") return;
 		emptyReply =
 			message.stopReason === "stop" &&
