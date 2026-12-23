@@ -106,6 +106,31 @@ python3 agent.py --task task.txt --workdir ./my-task \
 `--mcp-file servers.json`에 `[{"name": "이름", "url": "http://..."}]`를 주면 각 서버의 도구를
 `mcp_<이름>_<도구>`로 모델에 제공한다. streamable HTTP 서버만 지원한다.
 
+## pi에서 쓰기
+
+[pi](https://github.com/earendil-works/pi)에 이 저장소를 패키지로 설치하면 EXAONE 모델과 멈춤 규칙을 pi에서 쓸 수 있다. pi 1.11.0에서 확인했다.
+
+```sh
+export EXAONE_API_KEY='...'
+pi install https://github.com/sleegme/exaone-harness
+pi --provider exaone --model k-exaone_v2.5 --thinking low
+```
+
+아래 규칙은 EXAONE 모델을 쓸 때만 켜진다. 다른 모델에는 영향이 없다.
+
+- `guide.txt`를 시스템 프롬프트에 넣는다.
+- 프로젝트 파일이 그대로인데 같은 셸 명령을 다시 부르면, 실행하지 않고 이전 결과를 한 번 돌려준다. 바로 다시 부르면 실행한다.
+  새 메시지를 보내면 기억한 결과를 지운다. 파일이 20,000개를 넘는 폴더에서는 막지 않는다.
+- 셸 명령의 기본 제한 시간은 60초다. 모델이 더 길게 지정할 수 있다.
+- 빈 답이 오면 연속 3번까지 이어서 하라고 알린다.
+
+추론 강도는 `low`, `high`, `max`만 된다. API가 나머지를 거절해서 pi의 기본값 `medium`은 `high`로 올라간다. B 점수는 `low`로 냈다.
+
+`agent.py`와 같은 실행기는 아니다. 도구, 재시도, 문맥 압축은 pi의 것을 쓰고, 셸을 격리하지 않으며, 파일 변경은 내용 대신 크기와 수정 시각으로 판단한다.
+따라서 위 벤치마크 점수는 pi에서 쓸 때의 점수가 아니다.
+
+팩 테스트는 `npm install && npm test`로 돌린다. 실제 pi를 로컬 가짜 서버에 연결하며 EXAONE API는 호출하지 않는다.
+
 ## 테스트 범위
 
 `tests.py`는 실제 EXAONE API를 호출하지 않는다. 실제 ExaClient의 HTTP를 SSE 재생으로 대체해

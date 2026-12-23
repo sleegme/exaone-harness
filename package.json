@@ -1,0 +1,23 @@
+{
+  "name": "exaone-harness",
+  "version": "0.1.0",
+  "private": true,
+  "description": "EXAONE stop rules as a pi package",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./pi/extension.ts"]
+  },
+  "scripts": {
+    "test": "node --test pi/extension.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.0"
+  }
+}
