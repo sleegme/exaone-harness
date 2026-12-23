@@ -1,8 +1,66 @@
 # EXAONE coding agent
 
-Python 3.10 이상과 Linux의 `bubblewrap`(`bwrap`)이 필요하다. Python 패키지 설치는 필요 없다.
-이미 격리된 컨테이너 안에서는 `--no-bwrap`로 bwrap 셸 격리를 건너뛰고 작업 폴더 안에서 직접 실행한다.
-기존 벤치 하네스에서 독립된 실행기이며, `guide.txt`는 `guide-weak-v3.txt`의 복사본이다.
+EXAONE 멈춤 규칙(`guide.txt`)을 세 가지 모양으로 묶은 저장소다: 벤치마크용 Python 실행기 `agent.py`, pi에서 쓰는 패키지 `pi/`, 그리고 일반 사용자용 터미널 프로그램 `exaone`(`cli/`).
+
+## exaone: 일반 사용자용 터미널 프로그램
+
+`exaone`은 이 저장소의 멈춤 규칙을 기본으로 넣고, [pi](https://github.com/earendil-works/pi) 1.11.0에서 K-EXAONE 2.5에 필요한 것만 남긴 터미널 코딩 에이전트다.
+**LG AI Research가 만들지 않은 서드파티 도구다.** 설치에 Node.js 22.19 이상이 필요하고, 확장 프로그램 설치나 다른 회사 모델 선택은 없으며 따로 설정을 만들 필요가 없다.
+
+### 설치
+
+```sh
+npm install -g https://github.com/sleegme/exaone-harness/releases/download/exaone-v0.1.0/exaone-0.1.0.tgz
+```
+
+Linux에서만 확인했다. Windows와 macOS는 아직 돌려보지 않았다. 소스에서 직접 만들려면 `npm run pack`을 쓴다.
+
+### 처음 실행
+
+프로젝트 폴더에서 `exaone`을 치면 API 키를 물은 뒤 시작한다. 키는 화면에 보이지 않게 입력하고, 한 번만 넣으면 된다.
+입력한 키는 `~/.exaone/agent/auth.json`에 저장되고(파일 권한 600, 나만 읽을 수 있다) `api.exaone.ai` 인증에만 쓰인다.
+`EXAONE_API_KEY` 환경변수로도 키를 줄 수 있다. 저장된 키가 있으면 환경변수보다 저장된 키를 먼저 쓴다.
+
+**주의: `exaone`은 모델이 요청한 셸 명령을 샌드박스 없이 내 권한으로 그대로 실행한다.** 확인 절차도 없다.
+
+### 자주 쓰는 명령
+
+```sh
+exaone                    # 현재 폴더에서 대화 시작
+exaone -p "질문"         # 답만 출력하고 끝냄 (스크립트용)
+exaone -c                 # 이 폴더의 최근 대화 이어서
+exaone login              # API 키 바꾸기 (exaone logout은 지우기)
+exaone --help             # 도움말
+```
+
+대화 중에는 `/thinking`(사고 수준: `low`, `high`, `max`, 기본 `high`), `/new`, `/resume`, `/compact`, `/export`, `/hotkeys`, `/quit`을 쓴다.
+
+### 지우기
+
+```sh
+exaone logout && npm uninstall -g exaone
+```
+
+`logout`이 저장한 API 키를 지운다. 대화 기록과 설정이 든 `~/.exaone`은 그대로 남으니, 필요하면 직접 지운다.
+
+### 소스에서 빌드
+
+```sh
+npm ci && npm run build     # cli/dist/exaone.js (배포용: api.exaone.ai 고정)
+npm run pack                # 빌드 후 exaone-0.1.0.tgz를 만든다
+npm run typecheck           # cli/ 타입 검사 (strict, noEmit)
+npm test                    # pi 팩 테스트 (실제 pi + 로컬 가짜 서버)
+npm run test:cli            # 테스트용 사본과 배포용 사본을 포장·설치한 뒤 둘을 함께 검사하는 묶음 하나
+```
+
+`test:cli`는 매번 `EXAONE_EVIDENCE`(기본 `../exaone-cli-evidence`) 아래 새 폴더에 두 .tgz와 설치본, 로그를 남긴다.
+
+테스트용 사본만이 `cli/test/mock-url.mjs`의 가짜 서버 주소를 넣어 빌드된다. 배포용 사본은 `api.exaone.ai`만 바라보며 환경변수로 바꿀 수 없다.
+`exaone login`은 키 확인에 `GET /models`만 쓰고, API가 그 기능을 제공하지 않으면 확인하지 못했다고 말한 뒤 키를 저장한다. 확인에 토큰을 쓰는 호출은 없다.
+
+### 벤치마크 점수에 대해
+
+아래 비교표의 점수는 `agent.py`로 낸 것이다. `exaone`은 pi의 도구와 재시도, 맥락 압축을 그대로 쓰고 셸을 격리하지 않으므로 이 점수가 `exaone`의 점수가 아니다.
 
 ## 벤치마크 비교
 
@@ -13,7 +71,11 @@ Python 3.10 이상과 Linux의 `bubblewrap`(`bwrap`)이 필요하다. Python 패
 추론 강도가 서로 다르고(A·E max, B low, D xhigh, F high) 시작하지 못한 시도도 있어 같은 조건의 실력 비교는 아니다.
 자세한 주의 사항은 그림 아래에 있다.
 
-## 실행
+## Python 실행기
+
+Python 3.10 이상과 Linux의 `bubblewrap`(`bwrap`)이 필요하다. Python 패키지 설치는 필요 없다.
+이미 격리된 컨테이너 안에서는 `--no-bwrap`로 bwrap 셸 격리를 건너뛰고 작업 폴더 안에서 직접 실행한다.
+기존 벤치 하네스에서 독립된 실행기이며, `guide.txt`는 `guide-weak-v3.txt`의 복사본이다.
 
 작업 지시를 텍스트 파일에 쓰고 별도의 작업 폴더를 준비한다.
 

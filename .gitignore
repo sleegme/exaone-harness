@@ -10,3 +10,10 @@ logs/
 .env.*
 !.env.example
 node_modules/
+cli/dist/
+cli/guide.txt
+cli/README.md
+cli/LICENSE
+cli/NOTICES.md
+*.tgz
+.exaone/
