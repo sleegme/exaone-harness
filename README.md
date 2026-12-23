@@ -10,9 +10,11 @@ EXAONE 멈춤 규칙(`guide.txt`)을 세 가지 모양으로 묶은 저장소다
 ### 설치
 
 ```sh
-npm install -g https://github.com/sleegme/exaone-harness/releases/download/exaone-v0.1.0/exaone-0.1.0.tgz
+curl -fLO https://github.com/sleegme/exaone-harness/releases/download/exaone-v0.1.0/exaone-0.1.0.tgz
+npm install -g ./exaone-0.1.0.tgz
 ```
 
+npm 12부터는 인터넷 주소로 바로 설치하는 것이 기본으로 막혀 있어서 파일을 먼저 받는다.
 Linux에서만 확인했다. Windows와 macOS는 아직 돌려보지 않았다. 소스에서 직접 만들려면 `npm run pack`을 쓴다.
 
 ### 처음 실행
