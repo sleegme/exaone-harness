@@ -1,6 +1,6 @@
 {
 	"name": "exaone",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "K-EXAONE 2.5로 일하는 터미널 코딩 에이전트 (LG AI Research가 만들지 않은 서드파티 도구)",
 	"license": "SEE LICENSE IN LICENSE",
 	"type": "module",

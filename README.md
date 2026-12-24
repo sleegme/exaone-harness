@@ -10,8 +10,8 @@ EXAONE 멈춤 규칙(`guide.txt`)을 세 가지 모양으로 묶은 저장소다
 ### 설치
 
 ```sh
-curl -fLO https://github.com/sleegme/exaone-harness/releases/download/exaone-v0.1.0/exaone-0.1.0.tgz
-npm install -g ./exaone-0.1.0.tgz
+curl -fLO https://github.com/sleegme/exaone-harness/releases/download/exaone-v0.1.1/exaone-0.1.1.tgz
+npm install -g ./exaone-0.1.1.tgz
 ```
 
 npm 12부터는 인터넷 주소로 바로 설치하는 것이 기본으로 막혀 있어서 파일을 먼저 받는다.
@@ -49,7 +49,7 @@ exaone logout && npm uninstall -g exaone
 
 ```sh
 npm ci && npm run build     # cli/dist/exaone.js (배포용: api.exaone.ai 고정)
-npm run pack                # 빌드 후 exaone-0.1.0.tgz를 만든다
+npm run pack                # 빌드 후 exaone-0.1.1.tgz를 만든다
 npm run typecheck           # cli/ 타입 검사 (strict, noEmit)
 npm test                    # pi 팩 테스트 (실제 pi + 로컬 가짜 서버)
 npm run test:cli            # 테스트용 사본과 배포용 사본을 포장·설치한 뒤 둘을 함께 검사하는 묶음 하나
