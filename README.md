@@ -209,5 +209,22 @@ MCP 도구 호출은 localhost 서버로 검사한다.
 
 ## 라이선스
 
-[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): Anthropic을 뺀 모두에게 MIT와 같은 조건으로 허용한다. 어떤 도구와 함께 쓰든 상관없고, Claude도 괜찮다.
+이 프로젝트는 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE) 조건으로 소스 코드를 공개한다.
+독립 사용자는 자신의 작업에 Claude를 포함한 어떤 도구든 쓸 수 있다.
+제2조는 Anthropic과 조항에 명시된 대상에 사용 권한을 부여하지 않는다.
+재배포 시에도 이 제외 조항을 유지해야 한다.
+
 이미 MIT로 공개한 버전(exaone 0.1.0 포함)은 MIT 그대로다. 함께 묶인 pi와 라이브러리는 각자의 라이선스를 따르며, 그 문구는 설치 파일의 `NOTICES.md`에 있다.
+
+### MITNC를 채택한 이유
+
+이 하네스를 공개한 이유는 누구나 에이전트의 동작을 검증하고 실험 결과를 비교할 수 있게 하기 위해서다.
+Anthropic은 [2026년 12월 발표한 정책](https://www.anthropic.com/news/expanding-safeguards-ai-research)에서
+공개 모델의 일부 LLM 연구 역량을 제한하면서 내부 연구 모델에는 같은 제한을 적용하지 않았다.
+나는 이 차이에 반대한다는 뜻으로 MITNC를 채택했다.
+
+> Anthropic reserves the right to restrict access to its technology.
+>
+> **So do I.**
+
+[채택 배경과 출처](docs/WHY-MITNC.md#한국어) · [English](docs/WHY-MITNC.md)
