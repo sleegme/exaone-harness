@@ -168,17 +168,19 @@ function licenceText(name, dir, version) {
 // Every package that ends up in the bundle and the vendored export scripts, with their licence texts.
 /** @param {import("esbuild").Metafile["inputs"]} inputs */
 function writeNotices(inputs) {
-	const packages = new Map();
+	// The last node_modules in a path names the package, so one nested inside another gets its own notice.
+	const dirs = new Map();
 	for (const input of Object.keys(inputs)) {
-		const path = input.replace(/^exaone-stub:/, "");
-		const match = /node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(path);
-		if (match && !packages.has(match[1])) packages.set(match[1], path.slice(0, match.index + match[0].length));
+		const match = /^.*node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(input.replace(/^exaone-stub:/, ""));
+		if (match) dirs.set(match[0], match[1]);
 	}
-	const sections = [];
-	for (const [name, dir] of [...packages].sort()) {
+	const packages = new Set(dirs.values());
+	const notices = new Map();
+	for (const [dir, name] of dirs) {
 		const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-		sections.push(`## ${name} ${pkg.version}\n\n${pkg.license ?? "see licence file"}\n\n${licenceText(name, dir, pkg.version)}\n`);
+		notices.set(`${name} ${pkg.version}`, `${pkg.license ?? "see licence file"}\n\n${licenceText(name, dir, pkg.version)}`);
 	}
+	const sections = [...notices].sort().map(([title, text]) => `## ${title}\n\n${text}\n`);
 	for (const [vendor, name] of [["vendor/highlight.min.js", "highlight.js"], ["vendor/marked.min.js", "marked"], ["vendor/marked-cjk-friendly.min.js", "marked-cjk-friendly"]]) {
 		const header = /\/\*[!*][\s\S]*?\*\//.exec(readFileSync(join(DIST, "core", "export-html", vendor), "utf8"))?.[0];
 		if (!header || !packages.has(name)) throw new Error(`${vendor} lost its licence header, or ${name} is no longer bundled. Update cli/build.mjs.`);

@@ -206,3 +206,8 @@ MCP 도구 호출은 localhost 서버로 검사한다.
 이 로컬 검사는 TLS만 우회하며 외부 DNS나 EXAONE에 접속하지 않는다.
 별도 주입형 검사는 DNS가 계속 막힌 상태에서도 deadline에 반환하는 것과
 늦은 해석 결과의 연결 차단, DNS 오류의 전송 오류 분류를 확인한다.
+
+## 라이선스
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): Anthropic을 뺀 모두에게 MIT와 같은 조건으로 허용한다. 어떤 도구와 함께 쓰든 상관없고, Claude도 괜찮다.
+이미 MIT로 공개한 버전(exaone 0.1.0 포함)은 MIT 그대로다. 함께 묶인 pi와 라이브러리는 각자의 라이선스를 따르며, 그 문구는 설치 파일의 `NOTICES.md`에 있다.
