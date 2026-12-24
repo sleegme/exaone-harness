@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "EXAONE stop rules as a pi package",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
